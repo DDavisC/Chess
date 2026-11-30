@@ -6,7 +6,7 @@
 
 mod board;
 
-use board::{parse_square, square_name, Board, Move};
+use board::{parse_square, square_name, Board, Kind, Move};
 use std::io::{self, Write};
 use std::ops::ControlFlow;
 use std::rc::Rc;
@@ -49,7 +49,17 @@ fn parse_move(board: &Board, text: &str) -> Option<Move> {
     let clean: String = text.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
     let from = parse_square(clean.get(0..2)?)?;
     let to = parse_square(clean.get(2..4)?)?;
-    board.legal_moves().into_iter().find(|m| m.from == from && m.to == to)
+    // 5th letter picks the promotion piece. No letter = queen.
+    let promo = match clean.get(4..5) {
+        Some("r") => Kind::Rook,
+        Some("b") => Kind::Bishop,
+        Some("n") => Kind::Knight,
+        _ => Kind::Queen,
+    };
+    board
+        .legal_moves()
+        .into_iter()
+        .find(|m| m.from == from && m.to == to && (m.promo.is_none() || m.promo == Some(promo)))
 }
 
 fn show(game: &Game, highlights: &[usize], message: &str) {

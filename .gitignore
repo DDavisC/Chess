@@ -1,0 +1,14 @@
+# C++
+cpp/chess
+cpp/perft
+*.o
+vgcore.*
+
+# Rust
+rust-starter/target/
+Cargo.lock
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store

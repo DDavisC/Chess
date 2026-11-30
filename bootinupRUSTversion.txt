@@ -1,0 +1,27 @@
+1. Open WSL:
+
+powershell
+wsl
+
+2. Go to the folder you edited. This depends on where you made the changes:
+
+If you edited the copy on your Windows Desktop:
+bash
+cd /mnt/c/Users/Chanzilla/Desktop/chess/rust-starter
+If you edited the copy in WSL:
+bash
+cd ~/chess/rust-starter
+
+3. Run the tests, then play:
+
+bash
+cargo test
+cargo run
+
+The first build takes a little longer than later ones. cargo test should end with test result: ok. 5 passed. Then cargo run starts the game. Type moves like e2e4, and quit to exit.
+
+If you see cargo: command not found, Rust isn't installed in WSL yet:
+
+bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source ~/.cargo/env

@@ -79,6 +79,7 @@ impl Piece {
 pub struct Move {
     pub from: usize,
     pub to: usize,
+    pub promo: Option<Kind>, // what a pawn turns into, None for normal moves
 }
 
 /// Squares are 0..64: index = rank * 8 + file, so a1 = 0 and h8 = 63 (same as the C++ version).
@@ -87,6 +88,8 @@ pub struct Move {
 pub struct Board {
     squares: [Option<Piece>; 64],
     pub side: Color,
+    en_passant: Option<usize>, // square a pawn just skipped over
+    castling: [bool; 4],       // White short, White long, Black short, Black long
 }
 
 const KNIGHT: [(i32, i32); 8] = [(1, 2), (2, 1), (2, -1), (1, -2), (-1, -2), (-2, -1), (-2, 1), (-1, 2)];
@@ -99,6 +102,18 @@ fn offset(sq: usize, df: i32, dr: i32) -> Option<usize> {
     let file = (sq % 8) as i32 + df;
     let rank = (sq / 8) as i32 + dr;
     ((0..8).contains(&file) && (0..8).contains(&rank)).then(|| (rank * 8 + file) as usize)
+}
+
+/// One move normally, or four (queen, rook, bishop, knight) when a pawn reaches the last rank.
+fn promotions(piece: Piece, from: usize, to: usize) -> Vec<Move> {
+    let last_rank = to / 8 == 0 || to / 8 == 7;
+    match (piece.kind, last_rank) {
+        (Kind::Pawn, true) => [Kind::Queen, Kind::Rook, Kind::Bishop, Kind::Knight]
+            .into_iter()
+            .map(|k| Move { from, to, promo: Some(k) })
+            .collect(),
+        _ => vec![Move { from, to, promo: None }],
+    }
 }
 
 pub fn parse_square(s: &str) -> Option<usize> {
@@ -124,6 +139,8 @@ impl Board {
                 Piece::from_char(LAYOUT[row_from_top * 8 + i % 8] as char)
             }),
             side: Color::White,
+            en_passant: None,
+            castling: [true; 4],
         }
     }
 
@@ -134,13 +151,42 @@ impl Board {
     /// The heart of the functional design: returns a NEW board.
     /// (C++: `void makeMove(const Move&)` changed the board in place.)
     pub fn apply(&self, m: Move) -> Board {
+        let piece = self.squares[m.from];
+        let kind = piece.map(|p| p.kind);
+        let is_pawn = kind == Some(Kind::Pawn);
+        let is_king = kind == Some(Kind::King);
+
+        // Square of the pawn taken en passant (it sits behind the target square).
+        let ep_victim = (is_pawn && Some(m.to) == self.en_passant)
+            .then(|| if self.side == Color::White { m.to - 8 } else { m.to + 8 });
+
+        // Castling also moves a rook: (rook from, rook to).
+        let rook_move = match (is_king, m.to as i32 - m.from as i32) {
+            (true, 2) => Some((m.from + 3, m.from + 1)),  // short: h-rook to f
+            (true, -2) => Some((m.from - 4, m.from - 1)), // long: a-rook to d
+            _ => None,
+        };
+
         Board {
             squares: std::array::from_fn(|i| match i {
-                _ if i == m.to => self.squares[m.from],
+                _ if i == m.to => match m.promo {
+                    Some(k) => Some(Piece { kind: k, color: self.side }),
+                    None => piece,
+                },
                 _ if i == m.from => None,
+                _ if Some(i) == ep_victim => None,
+                _ if rook_move.is_some_and(|(_, to)| to == i) => rook_move.and_then(|(from, _)| self.squares[from]),
+                _ if rook_move.is_some_and(|(from, _)| from == i) => None,
                 _ => self.squares[i],
             }),
             side: self.side.opposite(),
+            // A 2-square pawn push leaves the skipped square open for en passant.
+            en_passant: (is_pawn && m.to.abs_diff(m.from) == 16).then(|| (m.from + m.to) / 2),
+            // Moving the king or a rook, or capturing a rook, loses that castling right.
+            castling: std::array::from_fn(|i| {
+                let squares = [[4, 7], [4, 0], [60, 63], [60, 56]][i];
+                self.castling[i] && !squares.iter().any(|&sq| sq == m.from || sq == m.to)
+            }),
         }
     }
 
@@ -178,8 +224,7 @@ impl Board {
         let captures = [-1, 1]
             .into_iter()
             .filter_map(|df| offset(from, df, dir))
-            .filter(|&sq| self.at(sq).is_some_and(|p| p.color != color));
-        // TODO(you): en passant capture and promotion.
+            .filter(|&sq| self.at(sq).is_some_and(|p| p.color != color) || Some(sq) == self.en_passant);
         one.into_iter().chain(two).chain(captures).collect()
     }
 
@@ -187,7 +232,7 @@ impl Board {
         let raw = match piece.kind {
             Kind::Pawn => self.pawn_targets(from, piece.color),
             Kind::Knight => self.steps(from, &KNIGHT),
-            Kind::King => self.steps(from, &KING), // TODO(you): castling
+            Kind::King => self.steps(from, &KING),
             Kind::Bishop => self.slides(from, &BISHOP),
             Kind::Rook => self.slides(from, &ROOK),
             Kind::Queen => self.slides(from, &[ROOK, BISHOP].concat()),
@@ -198,20 +243,51 @@ impl Board {
             .collect()
     }
 
-    /// Moves that follow piece movement rules but might leave your king in check.
-    pub fn pseudo_moves(&self) -> Vec<Move> {
+    /// Every move by the piece rules, except castling. Might leave your king in check.
+    fn basic_moves(&self) -> Vec<Move> {
         (0..64)
             .filter_map(|sq| self.at(sq).filter(|p| p.color == self.side).map(|p| (sq, p)))
-            .flat_map(|(from, p)| self.targets(from, p).into_iter().map(move |to| Move { from, to }))
+            .flat_map(|(from, p)| self.targets(from, p).into_iter().flat_map(move |to| promotions(p, from, to)))
             .collect()
+    }
+
+    /// Can `by` attack square `sq`? Puts a fake enemy piece there and checks if `by` can capture it.
+    fn attacked(&self, sq: usize, by: Color) -> bool {
+        let probe = Board {
+            squares: std::array::from_fn(|i| if i == sq { Some(Piece { kind: Kind::Pawn, color: by.opposite() }) } else { self.squares[i] }),
+            side: by,
+            ..*self
+        };
+        probe.basic_moves().iter().any(|m| m.to == sq)
+    }
+
+    /// Castling moves: rights still held, path empty, king never in or through check.
+    fn castle_moves(&self) -> Vec<Move> {
+        let (home, ci) = match self.side {
+            Color::White => (0, 0),
+            Color::Black => (56, 2),
+        };
+        let enemy = self.side.opposite();
+        let king_home = self.at(home + 4) == Some(Piece { kind: Kind::King, color: self.side });
+        let empty = |sqs: &[usize]| sqs.iter().all(|&sq| self.at(sq).is_none());
+        let safe = |sqs: &[usize]| sqs.iter().all(|&sq| !self.attacked(sq, enemy));
+        let short = self.castling[ci] && empty(&[home + 5, home + 6]) && safe(&[home + 4, home + 5, home + 6]);
+        let long = self.castling[ci + 1] && empty(&[home + 1, home + 2, home + 3]) && safe(&[home + 4, home + 3, home + 2]);
+        [(short, home + 6), (long, home + 2)]
+            .into_iter()
+            .filter(|&(ok, _)| king_home && ok)
+            .map(|(_, to)| Move { from: home + 4, to, promo: None })
+            .collect()
+    }
+
+    /// All moves by the piece rules, castling included. Might leave your king in check.
+    pub fn pseudo_moves(&self) -> Vec<Move> {
+        self.basic_moves().into_iter().chain(self.castle_moves()).collect()
     }
 
     pub fn in_check(&self, color: Color) -> bool {
         let king = (0..64).find(|&sq| self.at(sq) == Some(Piece { kind: Kind::King, color }));
-        // "Pretend it's the enemy's turn: can any of their moves land on my king?"
-        // (Pawn pushes can't, because the king's square is occupied.)
-        let enemy_view = Board { side: color.opposite(), ..*self };
-        king.is_some_and(|k| enemy_view.pseudo_moves().iter().any(|m| m.to == k))
+        king.is_some_and(|k| self.attacked(k, color.opposite()))
     }
 
     pub fn legal_moves(&self) -> Vec<Move> {
@@ -274,7 +350,7 @@ mod tests {
     #[test]
     fn apply_does_not_change_the_original() {
         let start = Board::initial();
-        let after = start.apply(Move { from: 12, to: 28 }); // e2e4
+        let after = start.apply(Move { from: 12, to: 28, promo: None }); // e2e4
         assert_eq!(start, Board::initial());
         assert_ne!(start, after);
     }
@@ -286,9 +362,37 @@ mod tests {
         }
     }
 
+    /// Build a board from FEN text (test use only).
+    fn from_fen(fen: &str) -> Board {
+        let parts: Vec<&str> = fen.split_whitespace().collect();
+        // Expand digits into dots, giving 64 chars, rank 8 first.
+        let chars: Vec<char> = parts[0]
+            .split('/')
+            .flat_map(|rank| rank.chars().flat_map(|c| c.to_digit(10).map_or(vec![c], |n| vec!['.'; n as usize])))
+            .collect();
+        Board {
+            squares: std::array::from_fn(|i| Piece::from_char(chars[(7 - i / 8) * 8 + i % 8])),
+            side: if parts[1] == "w" { Color::White } else { Color::Black },
+            en_passant: parse_square(parts[3]),
+            castling: std::array::from_fn(|i| parts[2].contains(['K', 'Q', 'k', 'q'][i])),
+        }
+    }
+
     #[test]
-    fn perft_depth_3() {
-        // Correct for depth <= 3 even without castling / en passant / promotion.
-        assert_eq!(perft(Board::initial(), 3), 8902);
+    fn perft_start() {
+        assert_eq!(perft(Board::initial(), 4), 197281);
+    }
+
+    #[test]
+    fn perft_kiwipete() {
+        // Tests castling, en passant and promotion.
+        assert_eq!(perft(from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq -"), 3), 97862);
+    }
+
+    #[test]
+    fn perft_more() {
+        assert_eq!(perft(from_fen("8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - -"), 4), 43238);
+        assert_eq!(perft(from_fen("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq -"), 3), 9467);
+        assert_eq!(perft(from_fen("rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ -"), 3), 62379);
     }
 }

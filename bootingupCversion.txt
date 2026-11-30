@@ -1,0 +1,19 @@
+wsl
+
+bash{
+rm -rf ~/chess
+cp -r /mnt/c/Users/(Name)/Desktop/chess ~/
+cd ~/chess/cpp}
+
+If you extracted it somewhere other than your Desktop, change the path in the cp line.
+Build and play:
+
+bash{
+make
+./chess}
+
+Optional checks:
+
+bash{
+make test       # rules tests, should say PASS 5 times
+make valgrind   # memory check, should say 0 errors}
